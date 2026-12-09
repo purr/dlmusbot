@@ -64,8 +64,9 @@ SP_DC: str = ""
 # Must be in Netscape format (first line "# Netscape HTTP Cookie File") -
 # it is load-tested at startup, and an unreadable one is logged as an error
 # and ignored rather than breaking every YouTube request.
-# Empty = no cookies (works for ~all public Music tracks via the Android
-# Music client trick). Cobalt.tools and Invidious use the same approach.
+# Empty = no cookies (public tracks work without them). If YouTube refuses
+# the signed-in session ("The page needs to be reloaded"), that download is
+# retried once without cookies.
 YT_COOKIES_FILE: str = ""
 
 # When YouTube answers "Sign in to confirm you're not a bot", mint a

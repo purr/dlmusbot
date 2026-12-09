@@ -1,8 +1,7 @@
-"""YouTubeMusicProvider — yt-dlp wrapper.
+"""YouTubeMusicProvider: a yt-dlp wrapper.
 
-Defaults to the Android Music player client so most age-gated / region-locked
-public Music tracks work without cookies (same trick cobalt.tools and
-Invidious use). Cookies are opt-in for private library content.
+Player clients are yt-dlp's defaults, and bot.ytdlp_update keeps yt-dlp
+itself current. Cookies are opt-in for age-gated and private content.
 """
 
 from __future__ import annotations
@@ -11,6 +10,7 @@ import asyncio
 import logging
 import os
 import re
+import shutil
 import threading
 import time
 from pathlib import Path
@@ -29,24 +29,30 @@ from .browser_session import BrowserTokenMinter
 log = logging.getLogger(__name__)
 
 
-# yt-dlp player_client trick — bypasses age-gate / SABR throttling without cookies.
-# Order matters: yt-dlp tries each in turn, first success wins.
+# Player clients are left to yt-dlp's default list. yt-dlp retunes it in each
+# release as YouTube changes, and a hard-coded list keeps a new release from
+# fixing anything: on 2026-12-09 the old list ("tv", "mweb", "web_safari",
+# "android_music", ...) reached only format 18 (360p video with 96k audio),
+# where the defaults returned format 140 (129k m4a audio) in half the time.
 #
+# yt-dlp needs an external JavaScript runtime to solve YouTube's player
+# challenges and enables only deno by default. Every runtime listed here
+# that is installed gets used; the server has node. Without one, yt-dlp
+# 2026.12.6 failed 2 of 3 test videos on 2026-12-09.
+_JS_RUNTIMES: dict[str, dict] = {"deno": {}, "node": {}}
+
+# YouTube also answers "The page needs to be reloaded" when it refuses the
+# signed-in session from the cookie jar while the same video plays without
+# cookies (yt-dlp issues 16212 and 17389), so that error gets one retry
+# without cookies.
+_SESSION_REFUSED_NEEDLE = "the page needs to be reloaded"
+
 # YouTube enforces a "Sign in to confirm you're not a bot" gate on most
 # server-side IPs that don't carry a valid PO Token, and no public player
 # client bypasses it any more. When we hit that gate, `browser_session`
 # mints a token in a headless chromium and we retry once; age-gated videos
 # are a different wall entirely and need YT_COOKIES_FILE (a signed-in adult
-# account) — nothing else lifts those. We still try the modern client list
-# first because authenticated / residential IPs often aren't gated at all.
-DEFAULT_PLAYER_CLIENTS = [
-    "tv",  # works with --no-cookies on some IPs
-    "mweb",  # mobile web — newer, partial pot exemption
-    "web_safari",  # safari UA bypass
-    "android_music",  # legacy fallback
-    "android",
-    "web",
-]
+# account) — nothing else lifts those.
 
 
 # yt-dlp reports every failure as an opaque DownloadError carrying the
@@ -190,12 +196,14 @@ def _ydl_opts(
         # the reason for the failure (age gate, rate limit, removed video)
         # is lost before `_classify_ydl_error` can read it.
         "ignoreerrors": True,
-        "extractor_args": {"youtube": {"player_client": DEFAULT_PLAYER_CLIENTS}},
+        "extractor_args": {},
+        # Copied: yt-dlp drops unsupported keys from this dict in place.
+        "js_runtimes": {name: dict(conf) for name, conf in _JS_RUNTIMES.items()},
     }
     if cookies_file:
         opts["cookiefile"] = cookies_file
     if extra:
-        # Merge extractor_args carefully — never clobber the player_client list.
+        # Merge extractor_args per extractor instead of replacing the dict.
         if "extractor_args" in extra:
             for k, v in extra["extractor_args"].items():
                 opts["extractor_args"].setdefault(k, {}).update(v)
@@ -327,6 +335,12 @@ class YouTubeMusicProvider(Provider):
         self._cookies_lock = threading.Lock()
         self._cookies_stamp = _cookies_stamp(self._cookies_path)
         self._validated_cookies = _validated_cookies_file(self._cookies_path)
+        if not any(shutil.which(name) for name in _JS_RUNTIMES):
+            log.error(
+                "no JavaScript runtime (%s) on PATH: yt-dlp cannot solve "
+                "YouTube's player challenges, most YouTube downloads will fail",
+                ", ".join(_JS_RUNTIMES),
+            )
 
     def _cookies_file(self) -> Optional[str]:
         """The validated cookie jar, re-checked whenever the file changes.
@@ -501,11 +515,26 @@ class YouTubeMusicProvider(Provider):
 
     # ---- yt-dlp helpers (sync, run in to_thread) ------------------------
 
-    def _extract_info(self, url: str, extra: Optional[dict] = None) -> Optional[dict]:
-        opts = _ydl_opts(extra, cookies_file=self._cookies_file())
+    def _ydl_extract(
+        self, url: str, extra: Optional[dict], *, download: bool
+    ) -> Optional[dict]:
+        cookies = self._cookies_file()
         try:
-            with yt_dlp.YoutubeDL(opts) as ydl:
-                return ydl.extract_info(url, download=False)
+            with yt_dlp.YoutubeDL(_ydl_opts(extra, cookies_file=cookies)) as ydl:
+                return ydl.extract_info(url, download=download)
+        except yt_dlp.utils.DownloadError as e:
+            if cookies is None or _SESSION_REFUSED_NEEDLE not in str(e).lower():
+                raise
+            log.warning(
+                "youtube refused the cookie session for %s, retrying without cookies",
+                url,
+            )
+        with yt_dlp.YoutubeDL(_ydl_opts(extra, cookies_file=None)) as ydl:
+            return ydl.extract_info(url, download=download)
+
+    def _extract_info(self, url: str, extra: Optional[dict] = None) -> Optional[dict]:
+        try:
+            return self._ydl_extract(url, extra, download=False)
         except yt_dlp.utils.DownloadError as e:
             reason = _classify_ydl_error(str(e))
             if reason:
@@ -524,23 +553,18 @@ class YouTubeMusicProvider(Provider):
         out_template: str,
         extra: Optional[dict] = None,
     ) -> Optional[dict]:
-        opts = _ydl_opts(
-            {
-                "skip_download": False,
-                "ignoreerrors": False,
-                "format": "bestaudio[ext=m4a]/bestaudio/best",
-                "outtmpl": out_template,
-                "noplaylist": True,
-                **(extra or {}),
-            },
-            cookies_file=self._cookies_file(),
-        )
+        opts = {
+            "skip_download": False,
+            "ignoreerrors": False,
+            "format": "bestaudio[ext=m4a]/bestaudio/best",
+            "outtmpl": out_template,
+            "noplaylist": True,
+            **(extra or {}),
+        }
         try:
-            with yt_dlp.YoutubeDL(opts) as ydl:
-                info = ydl.extract_info(
-                    f"https://music.youtube.com/watch?v={video_id}",
-                    download=True,
-                )
+            info = self._ydl_extract(
+                f"https://music.youtube.com/watch?v={video_id}", opts, download=True,
+            )
         except yt_dlp.utils.DownloadError as e:
             reason = _classify_ydl_error(str(e))
             if reason:

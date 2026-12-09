@@ -88,8 +88,7 @@ def build_default_registry(cfg) -> Registry:
     except Exception:
         log.exception("failed to load SoundCloud provider")
 
-    # YouTube Music — works for ~all public Music tracks via the
-    # android_music player client trick, no cookies needed.
+    # YouTube Music via yt-dlp; public tracks need no cookies.
     try:
         from .youtube_music.provider import YouTubeMusicProvider
         reg.register(YouTubeMusicProvider(

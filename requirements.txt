@@ -5,7 +5,10 @@ aiogram
 aiohttp
 pydantic
 rapidfuzz
-yt-dlp
+# [default] brings yt-dlp-ejs, YouTube's challenge solver scripts. No upper
+# bound: bot/ytdlp_update.py upgrades it at runtime. 2026.12.6 plays YouTube
+# after the 2026-12-08 change; 2026.06.09 got HTTP 403 on the audio.
+yt-dlp[default]>=2026.12.6
 mutagen
 loguru
 Pillow

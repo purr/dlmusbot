@@ -20,6 +20,9 @@ Telegram music download bot with inline search and direct-link downloads.
 
 - Python 3.12+ recommended
 - Optional but recommended: `ffmpeg` and `ffprobe` on `PATH`
+- For YouTube: `node` (22+) or `deno` on `PATH`. yt-dlp needs a JavaScript
+  runtime to solve YouTube's player challenges; without one most videos fail
+  with "The page needs to be reloaded", and the bot logs an error at startup.
 - Nothing else to install by hand: if the YouTube bot-gate is ever hit, the
   headless chromium that mints the proof-of-origin token downloads itself in
   the background (system libraries too, on a root Linux host). The token is
