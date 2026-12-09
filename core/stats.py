@@ -107,7 +107,11 @@ async def serialize_snapshot_bytes() -> bytes:
     reads bot_stats.json off disk mid-write."""
     async with _store._lock:
         payload = _store._serialize()
-    return json.dumps(payload, ensure_ascii=False, indent=2).encode("utf-8")
+        # Copy, so record() can keep appending while the thread dumps it.
+        payload["events"] = list(payload["events"])
+    return await asyncio.to_thread(
+        lambda: json.dumps(payload, ensure_ascii=False, indent=2).encode("utf-8")
+    )
 
 
 def _aggregate(

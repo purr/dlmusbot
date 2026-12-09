@@ -36,8 +36,10 @@ FORWARD_LOG_CHANNEL_ID: str = ""
 # Empty -> reuse FORWARD_LOG_CHANNEL_ID. Both empty -> backup off.
 BACKUP_CHANNEL_ID: str = ""
 BACKUP_INTERVAL_MINUTES: int = 10
-# How many recent backup archives to retain in the channel (older ones are
-# pruned only after a new one is safely uploaded + pinned).
+# How many recent backups to retain in the channel (older ones are pruned
+# only after a new one is safely uploaded + pinned). A backup is uploaded in
+# parts of at most 18 MiB (Telegram bots can download 20 MB per file) plus
+# one pinned index message that lists them.
 BACKUP_KEEP: int = 3
 BACKUP_STATE_FILE: str = "data/backup_state.json"
 

@@ -11,6 +11,7 @@ Design is deliberately paranoid (see the module's hardening notes):
 - The pinned message is the single source of truth. A bot cannot list
   channel history via the Bot API, but it can always read getChat().
   pinned_message — so the newest backup is pinned and restore reads it.
+  The pinned message is a text index naming every part's file_id.
 - NEVER delete the last good backup. Old backups are pruned to the most
   recent K, and only *after* a new one is uploaded + pinned + verified.
 - Local files are authoritative when healthy. Restore only replaces a
@@ -20,8 +21,9 @@ Design is deliberately paranoid (see the module's hardening notes):
   memory (lock-consistent) so it can't race the delivery-path os.replace.
 - Only cache.json + bot_stats.json + manifest.json are ever archived —
   never secrets (TOTP seeds, cookies) that share the data/ directory.
-- Binding size ceiling is the 20 MB getFile *download* cap, not the 50 MB
-  upload cap: an archive between them uploads fine but is un-restorable.
+- getFile downloads at most 20 MB, so the archive is uploaded in parts of
+  at most 18 MiB and joined again on restore. The single archive outgrew
+  that cap on 2026-12-07 (18.2 MB gz) and backups stopped until the split.
 - All of it is best-effort: any failure is logged and swallowed, never
   crashing the bot.
 """
@@ -54,12 +56,14 @@ CACHE_MEMBER = "cache.json"
 STATS_MEMBER = "bot_stats.json"
 MAGIC = "dlmus-backup-v1"
 
+INDEX_MAGIC = "dlmus-backup-parts-v1"
+STATE_VERSION = 2
+
 _MiB = 1024 * 1024
-# Binding ceiling is the 20 MB getFile *download* cap. Refuse well below it
-# so we never publish an archive that can be uploaded but not restored.
+# getFile refuses files above 20 MB; parts stay below it with margin.
 DOWNLOAD_CAP = 20 * _MiB
-HARD_BYTES = 18 * _MiB   # refuse to upload at/above this (un-restorable soon)
-WARN_BYTES = 15 * _MiB   # warn loudly approaching the wall
+PART_BYTES = 18 * _MiB
+INDEX_TEXT_LIMIT = 4096  # Telegram's message length cap
 # A cache that suddenly holds <50% of its last-known size signals corruption
 # / empty-load; refuse to propagate that into the durable copy.
 SHRINK_RATIO = 0.5
@@ -189,6 +193,56 @@ def _unpack(archive: bytes) -> Optional[dict]:
     return {"manifest": manifest, "cache": cache_b, "stats": stats_b}
 
 
+def _split(archive: bytes) -> list[bytes]:
+    return [archive[i:i + PART_BYTES] for i in range(0, len(archive), PART_BYTES)]
+
+
+def _index_text(
+    cache_count: int, stats_count: int, archive: bytes,
+    parts: list[tuple[int, str, int]],
+) -> str:
+    """Pinned index: a readable summary, then one JSON line that restore
+    parses. `parts` holds (message_id, file_id, size) in archive order."""
+    index = {
+        "magic": INDEX_MAGIC,
+        "size": len(archive),
+        "sha256": _sha(archive),
+        "parts": [
+            {"message_id": mid, "file_id": fid, "size": size}
+            for mid, fid, size in parts
+        ],
+    }
+    return (
+        f"dlmus backup\ncache {n_of(cache_count, 'entry', 'entries')}\n"
+        f"stats {n_of(stats_count, 'event')}\n"
+        f"{n_of(len(parts), 'part')}, {len(archive) / _MiB:.2f} MiB\n"
+        + json.dumps(index, separators=(",", ":"))
+    )
+
+
+def _parse_index(text: Optional[str]) -> Optional[dict]:
+    if not text:
+        return None
+    try:
+        index = json.loads(text.rsplit("\n", 1)[-1])
+    except ValueError:
+        return None
+    if (
+        not isinstance(index, dict)
+        or index.get("magic") != INDEX_MAGIC
+        or not isinstance(index.get("parts"), list)
+        or not index["parts"]
+    ):
+        return None
+    return index
+
+
+async def _download(bot: Bot, file_id: str) -> bytes:
+    f = await bot.get_file(file_id)
+    buf = await bot.download_file(f.file_path)
+    return buf.read() if buf else b""
+
+
 async def _fetch_remote(
     bot: Bot, chat_id: Any
 ) -> tuple[bool, Optional[tuple[int, dict]]]:
@@ -196,7 +250,8 @@ async def _fetch_remote(
 
     Returns (reached, payload) where `reached` distinguishes 'Telegram
     unreachable' (suspend backups) from 'reached, no valid backup' (safe to
-    start fresh). payload = (message_id, unpacked-dict) or None.
+    start fresh). payload = (message_id, unpacked-dict) or None; the dict
+    also carries `generation`, the message ids that make up this backup.
     """
     try:
         chat = await bot.get_chat(chat_id)
@@ -204,33 +259,43 @@ async def _fetch_remote(
         log.warning("[backup] get_chat failed: %s", e)
         return (False, None)
     msg = getattr(chat, "pinned_message", None)
-    doc = getattr(msg, "document", None) if msg else None
-    if not msg or not doc:
+    if not msg:
         return (True, None)
-    if getattr(doc, "file_name", None) != ARCHIVE_NAME:
-        log.info("[backup] pinned message is not a dlmus backup; ignoring")
-        return (True, None)
-    size = getattr(doc, "file_size", None) or 0
-    if size > DOWNLOAD_CAP:
-        log.critical(
-            "[backup] pinned backup is %.1f MB > 20 MB download cap — "
-            "CANNOT restore it. Bound the cache or use a local Bot API server.",
-            size / _MiB,
-        )
-        return (True, None)
+    index = _parse_index(getattr(msg, "text", None))
+    doc = getattr(msg, "document", None)
     try:
-        f = await bot.get_file(doc.file_id)
-        buf = await bot.download_file(f.file_path)
-        archive = buf.read() if buf else None
+        if index is not None:
+            chunks = [await _download(bot, p["file_id"]) for p in index["parts"]]
+            archive = b"".join(chunks)
+            if len(archive) != index.get("size") or _sha(archive) != index.get("sha256"):
+                log.warning("[backup] pinned backup parts don't match the index; ignoring")
+                return (True, None)
+            generation = [p["message_id"] for p in index["parts"] if p.get("message_id")]
+            generation.append(msg.message_id)
+        elif doc is not None and getattr(doc, "file_name", None) == ARCHIVE_NAME:
+            # Single-file backup from before the split.
+            size = getattr(doc, "file_size", None) or 0
+            if size > DOWNLOAD_CAP:
+                log.critical(
+                    "[backup] pinned backup is %.1f MB > 20 MB download cap, "
+                    "cannot restore it", size / _MiB,
+                )
+                return (True, None)
+            archive = await _download(bot, doc.file_id)
+            generation = [msg.message_id]
+        else:
+            log.info("[backup] pinned message is not a dlmus backup; ignoring")
+            return (True, None)
     except Exception as e:
         log.warning("[backup] download of pinned backup failed: %s", e)
         return (True, None)
     if not archive:
         return (True, None)
-    unpacked = _unpack(archive)
+    unpacked = await asyncio.to_thread(_unpack, archive)
     if unpacked is None:
         log.warning("[backup] pinned backup failed validation; ignoring")
         return (True, None)
+    unpacked["generation"] = generation
     return (True, (msg.message_id, unpacked))
 
 
@@ -316,10 +381,15 @@ def _merge_stats(local: Optional[bytes], remote: bytes) -> tuple[bytes, int]:
 # ---- state file -----------------------------------------------------------
 
 def _load_state(path: Path) -> dict:
+    """State of an older layout (version 1 tracked single messages in
+    `prev_ids`) is discarded; the pinned backup re-seeds it at boot."""
     try:
-        return json.loads(Path(path).read_text(encoding="utf-8"))
+        state = json.loads(Path(path).read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return {}
+    if not isinstance(state, dict) or state.get("version") != STATE_VERSION:
+        return {}
+    return state
 
 
 def _save_state(path: Path, state: dict) -> None:
@@ -346,11 +416,12 @@ async def merge_on_boot(
     switched server self-heals and a partially-populated one gets topped up.
     A corrupt local file is quarantined and replaced by the backup. Returns a
     dict the BackupManager uses to seed its state:
-        {backup_ready, message_id, remote_manifest, baseline_cache}.
+        {backup_ready, message_id, generation, remote_manifest, baseline_cache}.
     """
     out: dict[str, Any] = {
         "backup_ready": False,
         "message_id": None,
+        "generation": None,
         "remote_manifest": None,
         "baseline_cache": None,
     }
@@ -383,6 +454,7 @@ async def merge_on_boot(
     message_id, unpacked = payload
     manifest = unpacked["manifest"]
     out["message_id"] = message_id
+    out["generation"] = unpacked["generation"]
     out["remote_manifest"] = manifest
     m_bot = manifest.get("bot_id")
 
@@ -453,6 +525,7 @@ class BackupManager:
         self._baseline_cache = boot.get("baseline_cache")
         if boot.get("message_id") and not self._state.get("message_id"):
             self._state["message_id"] = boot["message_id"]
+            self._state["generation"] = boot.get("generation") or [boot["message_id"]]
         rm = boot.get("remote_manifest") or {}
         if rm and not self._state.get("sha_cache"):
             self._state["sha_cache"] = rm.get("sha_cache")
@@ -548,6 +621,7 @@ class BackupManager:
             if payload:
                 mid, unpacked = payload
                 self._state.setdefault("message_id", mid)
+                self._state.setdefault("generation", unpacked["generation"])
                 self._baseline_cache = max(
                     self._baseline_cache or 0,
                     int(unpacked["manifest"].get("count_cache") or 0),
@@ -592,39 +666,45 @@ class BackupManager:
             "raw_stats": len(stats_bytes),
         }
         manifest_bytes = json.dumps(manifest, ensure_ascii=False).encode("utf-8")
-        archive = _build_archive({
+        # gzip of ~70 MB takes ~3.6 s; off the event loop so the bot keeps
+        # answering while it runs.
+        archive = await asyncio.to_thread(_build_archive, {
             CACHE_MEMBER: cache_bytes,
             STATS_MEMBER: stats_bytes,
             MANIFEST_NAME: manifest_bytes,
         })
-        gz = len(archive)
+        chunks = _split(archive)
 
-        # 7. size-guard against the 20 MB download wall.
-        if gz >= HARD_BYTES:
-            log.critical(
-                "[backup] archive is %.1f MB (>= %d MB) — NOT uploading; it "
-                "would be un-restorable past the 20 MB download cap. Bound the "
-                "cache (LRU) or run a local Bot API server.",
-                gz / _MiB, HARD_BYTES // _MiB,
+        # 7. upload the parts, then the index that names them. Multi-MB
+        # parts on a busy uplink can exceed aiogram's default request
+        # timeout (the observed "tick failed" cause), hence the own deadline.
+        parts: list[tuple[int, str, int]] = []
+        try:
+            for i, chunk in enumerate(chunks, 1):
+                part_msg = await self._bot.send_document(
+                    self._chat_id,
+                    BufferedInputFile(chunk, filename=f"{ARCHIVE_NAME}.part{i:02d}"),
+                    caption=f"dlmus backup part {i}/{len(chunks)}",
+                    disable_notification=True,
+                    request_timeout=180,
+                )
+                parts.append((part_msg.message_id, part_msg.document.file_id, len(chunk)))
+            text = _index_text(cache_count, stats_count, archive, parts)
+            if len(text) > INDEX_TEXT_LIMIT:
+                raise RuntimeError(
+                    f"index for {len(parts)} parts is {len(text)} chars, "
+                    f"over the {INDEX_TEXT_LIMIT} message limit"
+                )
+            msg = await self._bot.send_message(
+                self._chat_id, text, parse_mode=None, disable_notification=True,
             )
-            return "refused-size"
-        if gz >= WARN_BYTES:
-            log.warning("[backup] archive %.1f MB — approaching the 20 MB "
-                        "download wall", gz / _MiB)
+        except Exception:
+            # Nothing points at these parts yet, so they are pure clutter.
+            await self._delete_quietly([mid for mid, _, _ in parts])
+            raise
+        generation = [mid for mid, _, _ in parts] + [msg.message_id]
 
-        # 8. upload. Multi-MB archives on a busy uplink can exceed
-        # aiogram's default request timeout — the observed "tick failed"
-        # cause — so give the upload its own generous deadline.
-        msg = await self._bot.send_document(
-            self._chat_id,
-            BufferedInputFile(archive, filename=ARCHIVE_NAME),
-            caption=(f"dlmus backup\ncache {n_of(cache_count, 'entry', 'entries')}\n"
-                     f"stats {n_of(stats_count, 'event')}"),
-            disable_notification=True,
-            request_timeout=180,
-        )
-
-        # 9. pin + verify (the commit point). Do NOT advance state on failure.
+        # 8. pin + verify (the commit point). Do NOT advance state on failure.
         try:
             await self._bot.pin_chat_message(
                 self._chat_id, msg.message_id, disable_notification=True
@@ -638,24 +718,28 @@ class BackupManager:
                       "backup pinned, not advancing state", e)
             return "pin-failed"
 
-        # 10. advance state atomically BEFORE any destructive delete.
-        old_id = self._state.get("message_id")
-        prev = list(self._state.get("prev_ids") or [])
-        if old_id and old_id != msg.message_id:
-            prev.append(old_id)
+        # 9. advance state atomically BEFORE any destructive delete.
+        prev = list(self._state.get("prev_generations") or [])
+        old_gen = self._state.get("generation")
+        if old_gen and msg.message_id not in old_gen:
+            prev.append(old_gen)
         self._state = {
+            "version": STATE_VERSION,
             "message_id": msg.message_id,
+            "generation": generation,
+            "prev_generations": prev,
             "sha_cache": sha_c, "sha_stats": sha_s,
             "count_cache": cache_count, "count_stats": stats_count,
-            "prev_ids": prev, "ts": manifest["ts"],
+            "ts": manifest["ts"],
         }
         _save_state(self._state_path, self._state)
         self._baseline_cache = max(self._baseline_cache or 0, cache_count)
 
-        # 11. prune to keep-last-K (best-effort, only after state is durable).
+        # 10. prune to keep-last-K (best-effort, only after state is durable).
         await self._prune_old()
-        log.info("[backup] uploaded (cache=%d, stats=%d, %.2f MB gz)",
-                 cache_count, stats_count, gz / _MiB)
+        log.info("[backup] uploaded %s (cache=%d, stats=%d, %.2f MiB gz)",
+                 n_of(len(parts), "part"), cache_count, stats_count,
+                 len(archive) / _MiB)
         return "uploaded"
 
     async def _ensure_pinned(self) -> None:
@@ -674,17 +758,23 @@ class BackupManager:
         except Exception as e:
             log.debug("[backup] pin-health check failed: %s", e)
 
-    async def _prune_old(self) -> None:
-        prev = list(self._state.get("prev_ids") or [])
-        keep_prev = self._keep - 1
-        excess = prev[:-keep_prev] if keep_prev > 0 else prev
-        remaining = prev[-keep_prev:] if keep_prev > 0 else []
-        for mid in excess:
+    async def _delete_quietly(self, message_ids: list[int]) -> None:
+        for mid in message_ids:
             try:
                 await self._bot.delete_message(self._chat_id, mid)
             except Exception as e:
                 # 48h delete window / already gone — drop it, never retry
                 # forever. Restore is unaffected (uses the pinned message).
-                log.debug("[backup] prune delete %s failed: %s", mid, e)
-        self._state["prev_ids"] = remaining
+                log.debug("[backup] delete %s failed: %s", mid, e)
+
+    async def _prune_old(self) -> None:
+        """Keep the newest BACKUP_KEEP backups; each one is all of its
+        part messages plus the index message."""
+        prev = list(self._state.get("prev_generations") or [])
+        keep_prev = self._keep - 1
+        excess = prev[:-keep_prev] if keep_prev > 0 else prev
+        remaining = prev[-keep_prev:] if keep_prev > 0 else []
+        for generation in excess:
+            await self._delete_quietly(generation)
+        self._state["prev_generations"] = remaining
         _save_state(self._state_path, self._state)

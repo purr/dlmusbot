@@ -116,7 +116,9 @@ class FileIdCache:
         `os.replace` (and gets an atomic, consistent view)."""
         await self._ensure_loaded()
         async with self._lock:
-            return self._serialize_locked()
+            # ~1.9 s for 136k entries; in a thread like _flush, still under
+            # the lock, so no writer can change _data meanwhile.
+            return await asyncio.to_thread(self._serialize_locked)
 
     def _flush(self) -> None:
         atomic_write_bytes(self._path, self._serialize_locked())
