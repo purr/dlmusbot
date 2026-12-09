@@ -122,7 +122,9 @@ async def _get_json(
         async with session.get(url, **kwargs) as resp:
             if resp.status != 200:
                 body = (await resp.text())[:300]
-                raise AuthError(f"GET {url} -> {resp.status}: {body}")
+                raise AuthError(
+                    f"GET {url} -> {resp.status}: {body}", status=resp.status,
+                )
             return await resp.json(content_type=None)
     except (aiohttp.ClientError, asyncio.TimeoutError) as e:
         raise AuthError(f"network error fetching {url}: {e}") from e

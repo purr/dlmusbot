@@ -40,6 +40,7 @@ class DownloadQueue(Generic[T]):
         self._change: asyncio.Event = asyncio.Event()
         self._workers: list[asyncio.Task] = []
         self._running = False
+        self._active = 0
 
     async def start(self) -> None:
         if self._running:
@@ -122,6 +123,11 @@ class DownloadQueue(Generic[T]):
         such cancelled jobs. Fine for the cosmetic position label."""
         return sum(len(b) for b in self._buckets.values())
 
+    @property
+    def idle(self) -> bool:
+        """True when no job is running or waiting for a worker."""
+        return self._active == 0 and self.pending == 0
+
     def _pending_in_order(self) -> list[asyncio.Future[T]]:
         """Futures in projected dequeue order under round-robin draining:
         depth 0 of every bucket in rotation order, then depth 1, and so
@@ -163,6 +169,7 @@ class DownloadQueue(Generic[T]):
             self._signal_change()
             if fut.cancelled():
                 continue
+            self._active += 1
             try:
                 result = await job()
                 if not fut.done():
@@ -175,3 +182,5 @@ class DownloadQueue(Generic[T]):
                 log.exception("download worker %d job failed", idx)
                 if not fut.done():
                     fut.set_exception(e)
+            finally:
+                self._active -= 1

@@ -78,6 +78,12 @@ YT_COOKIES_FILE: str = ""
 # copied over. False = never launch a browser.
 YT_BROWSER_POTOKEN: bool = True
 
+# YouTube breaks old yt-dlp releases every few weeks and the fix ships as a
+# new release. True = check PyPI hourly; when a newer yt-dlp is out, wait
+# until no download runs, pip-install it into this interpreter and restart
+# the bot to load it. The log channel gets a note. False = update by hand.
+YT_DLP_AUTO_UPDATE: bool = True
+
 
 # --- Download / queue ------------------------------------------------------
 

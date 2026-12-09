@@ -7,6 +7,7 @@ Runtime dependencies are expected from the active Python environment
 from __future__ import annotations
 
 import asyncio
+import os
 import sys
 
 
@@ -29,9 +30,16 @@ def main() -> int:
         print("error: set BOT_TOKEN in config.py", file=sys.stderr)
         return 2
     try:
-        asyncio.run(run(config))
+        restart = asyncio.run(run(config))
     except KeyboardInterrupt:
         print("bye")
+        return 0
+    if restart:
+        # A new yt-dlp is on disk; only a fresh interpreter loads it cleanly.
+        # exec keeps the PID, so pm2 (or a plain terminal) carries on.
+        print("restarting to load the updated yt-dlp", flush=True)
+        sys.stderr.flush()
+        os.execv(sys.executable, [sys.executable, *sys.argv])
     return 0
 
 

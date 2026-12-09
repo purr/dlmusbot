@@ -561,6 +561,11 @@ async def _safe_search(provider, query: str, limit: int) -> list[Track]:
             PROVIDER_SEARCH_TIMEOUT_S,
         )
         return []
+    except DlmusError as e:
+        # A known provider failure (dead cookie, API down) is one line; a
+        # traceback per inline keystroke buried the log on 2026-12-08.
+        logger.warning("provider {} search failed: {}", provider.name, e)
+        return []
     except Exception:
         logger.exception("provider {} search failed", provider.name)
         return []

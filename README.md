@@ -46,7 +46,13 @@ Key settings:
 - `YT_BROWSER_POTOKEN` (optional, default on; mints a YouTube proof-of-origin
   token in a self-installing headless chromium when YouTube answers "Sign in to
   confirm you're not a bot", then retries that download once)
-- `FORWARD_LOG_CHANNEL_ID` (optional forwarding log channel)
+- `YT_DLP_AUTO_UPDATE` (default on; checks PyPI hourly, and when a newer
+  yt-dlp is out it waits until no download runs, pip-installs it into the
+  bot's interpreter and restarts the bot in place to load it)
+- `FORWARD_LOG_CHANNEL_ID` (optional forwarding log channel; also gets
+  operator alerts, at most one per topic per hour: Spotify refusing the
+  `SP_DC` cookie or the TOTP code, a yt-dlp auto-update and its restart, a
+  failed auto-update)
 - `DOWNLOAD_CONCURRENCY` (optional; 0 = auto, one worker per CPU core)
 - `MAX_FILE_MB`
 - `INLINE_RESULTS`

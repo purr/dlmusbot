@@ -6,7 +6,12 @@ class SpotifyDownloaderError(Exception):
 
 
 class AuthError(SpotifyDownloaderError):
-    """Failure obtaining or using a Spotify access token."""
+    """Failure obtaining or using a Spotify access token. `status` is the
+    HTTP status when Spotify answered, None for network failures."""
+
+    def __init__(self, message: str = "", *, status: int | None = None):
+        super().__init__(message)
+        self.status: int | None = status
 
 
 class TokenExpiredError(SpotifyDownloaderError):

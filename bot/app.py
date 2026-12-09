@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+from pathlib import Path
 from typing import Any
 
 from aiogram import Bot, Dispatcher
@@ -21,6 +22,8 @@ from .dm_probe import DMProbe
 from .flood import flood_control_middleware
 from .handlers import ROUTERS
 from .jobs import JobRunner
+from .ops_alert import OpsAlerts, watch_spotify_auth
+from .ytdlp_update import YtDlpUpdater
 
 log = logging.getLogger(__name__)
 
@@ -32,8 +35,9 @@ async def _set_default_commands(bot: Bot) -> None:
     ])
 
 
-async def run(cfg: Any) -> None:
-    """Build everything from `cfg` and run the bot until cancelled."""
+async def run(cfg: Any) -> bool:
+    """Build everything from `cfg` and run the bot until cancelled.
+    Returns True when the process should restart to load a new yt-dlp."""
     registry = build_default_registry(cfg)
     if not registry.all():
         raise RuntimeError(
@@ -167,6 +171,22 @@ async def run(cfg: Any) -> None:
 
     await _set_default_commands(bot)
 
+    alerts = OpsAlerts(
+        bot,
+        getattr(cfg, "FORWARD_LOG_CHANNEL_ID", ""),
+        Path("data/ops_alerts.json"),
+    )
+    background: list[asyncio.Task] = []
+    spotify = registry.get("spotify")
+    if spotify is not None:
+        background.append(asyncio.create_task(
+            watch_spotify_auth(alerts, spotify), name="spotify-auth-watch",
+        ))
+    updater = None
+    if getattr(cfg, "YT_DLP_AUTO_UPDATE", True) and registry.get("youtube_music"):
+        updater = YtDlpUpdater(queue=queue, alerts=alerts, stop_polling=dp.stop_polling)
+        background.append(asyncio.create_task(updater.run(), name="ytdlp-update"))
+
     try:
         await dp.start_polling(
             bot,
@@ -176,7 +196,12 @@ async def run(cfg: Any) -> None:
                 "callback_query",
             ],
         )
+        if updater is not None and updater.update_due:
+            await updater.install()
     finally:
+        for task in background:
+            task.cancel()
+        await asyncio.gather(*background, return_exceptions=True)
         await queue.stop()
         await job_runner.close()
         await bot_stats.shutdown_flush()
@@ -189,3 +214,4 @@ async def run(cfg: Any) -> None:
                 log.exception("[backup] shutdown backup failed")
         await registry.close_all()
         await bot.session.close()
+    return updater is not None and updater.update_due is not None

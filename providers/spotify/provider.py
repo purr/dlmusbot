@@ -28,6 +28,7 @@ from ._internal.auth import (
     get_client_token,
 )
 from ._internal.exceptions import (
+    AuthError,
     HandshakeError,
     LoginError,
     MercuryError,
@@ -71,6 +72,22 @@ TOKEN_REFRESH_LEEWAY_S = 60
 # Same idea for the pathfinder client-token. Spotify hands these out with a
 # multi-day lifetime, so a few minutes of leeway is plenty.
 CLIENT_TOKEN_REFRESH_LEEWAY_S = 300
+
+# /api/token refusals and what the operator has to do about each. 401 was
+# a dead sp_dc (seen 2026-12-07); 400 "Unauthorized request" is a wrong or
+# missing TOTP code (reproduced 2026-12-09 with an old secret version).
+_AUTH_REFUSED_HINTS: dict[int, str] = {
+    401: (
+        "Spotify rejected the sp_dc cookie (HTTP 401), the login session has "
+        "ended. Log in on open.spotify.com in a private window, copy the "
+        "sp_dc cookie into SP_DC in config.py and restart the bot."
+    ),
+    400: (
+        "Spotify rejected the TOTP code (HTTP 400). The secret has rotated "
+        "and the mirrors in auth.TOTP_SECRETS_URLS have not caught up yet."
+    ),
+    403: "Spotify refused the access token request (HTTP 403).",
+}
 
 # Audio formats we'll ask librespot for, ordered highest-quality-first.
 # Only OGG_VORBIS variants are listed because they're the only librespot-
@@ -259,6 +276,10 @@ class SpotifyProvider(Provider):
         # own /api/token request (and TOTP secret fetch), hammering Spotify
         # for nothing.
         self._token_lock = asyncio.Lock()
+        # Why Spotify refused the last token mint, None once a mint works.
+        # bot.ops_alert posts it to the log channel: a dead sp_dc took every
+        # Spotify request down for 1.5 days unnoticed (2026-12-07).
+        self.auth_failure: Optional[str] = None
         # client_id is reported by the /api/token response and is needed to
         # mint the pathfinder client-token below.
         self._client_id: Optional[str] = None
@@ -332,7 +353,14 @@ class SpotifyProvider(Provider):
             if not force_refresh and self._token and now < self._token_expires_at:
                 return self._token
             assert self._http is not None
-            token_info = await get_access_token(self._sp_dc, session=self._http)
+            try:
+                token_info = await get_access_token(self._sp_dc, session=self._http)
+            except AuthError as e:
+                # Only a refusal counts; network errors and 5xx pass on their own.
+                if e.status in _AUTH_REFUSED_HINTS:
+                    self.auth_failure = _AUTH_REFUSED_HINTS[e.status]
+                raise
+            self.auth_failure = None
             self._token = token_info["accessToken"]
             client_id = token_info.get("clientId")
             if client_id:
