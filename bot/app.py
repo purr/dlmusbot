@@ -18,6 +18,7 @@ from core.queue import DownloadQueue
 from providers.registry import build_default_registry
 
 from . import backup as backup_mod
+from .collection import CollectionRunner
 from .dm_probe import DMProbe
 from .flood import flood_control_middleware
 from .handlers import ROUTERS
@@ -141,6 +142,12 @@ async def run(cfg: Any) -> bool:
         max_user_queue=int(getattr(cfg, "MAX_USER_QUEUE", 10) or 10),
     )
     await job_runner.start()
+    collections = CollectionRunner(
+        bot=bot,
+        job_runner=job_runner,
+        queue=queue,
+        max_tracks=int(getattr(cfg, "MAX_COLLECTION_TRACKS", 100) or 100),
+    )
 
     # Start the periodic backup loop (no-op unless a valid, admin-with-Edit-
     # Messages channel exists — it validates + self-disables otherwise).
@@ -160,6 +167,7 @@ async def run(cfg: Any) -> bool:
     dp["cache"] = cache
     dp["queue"] = queue
     dp["job_runner"] = job_runner
+    dp["collections"] = collections
     dp["dm_probe"] = dm_probe
     dp["bot_username"] = me.username or ""
     dp["inline_results_limit"] = int(cfg.INLINE_RESULTS)
@@ -202,6 +210,7 @@ async def run(cfg: Any) -> bool:
         for task in background:
             task.cancel()
         await asyncio.gather(*background, return_exceptions=True)
+        await collections.close()
         await queue.stop()
         await job_runner.close()
         await bot_stats.shutdown_flush()

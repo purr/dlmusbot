@@ -184,6 +184,16 @@ class DeliveryTarget:
     original_spotify_url: Optional[str] = None
     request_query: Optional[str] = None
     request_source: Optional[str] = None
+    # One track of a whole album/playlist download: runs in the queue's
+    # low-priority lane, outside the per-user cap (the collection has its
+    # own track limit), and without a "Requested by" line per forwarded
+    # track (the collection posts one for all of them).
+    collection_item: bool = False
+    # Queue future of this request's fresh download, once one is queued.
+    job_future: Optional[asyncio.Future] = None
+    # "delivered" once the audio is in the chat, "dm_blocked" when the
+    # user's DM turned out closed. Stays None for every other failure.
+    outcome: Optional[str] = None
 
 
 class JobRunner:
@@ -307,6 +317,24 @@ class JobRunner:
         task.add_done_callback(self._queue_tasks.discard)
         return task
 
+    async def deliver(
+        self,
+        queue: DownloadQueue,
+        provider: Provider,
+        track: Track,
+        target: DeliveryTarget,
+    ) -> str:
+        """Like `enqueue`, but returns only once the request is finished:
+        "delivered" | "dm_blocked" | "failed". Failures are already shown
+        to the user by then, same as for any other request."""
+        await self._dispatch(queue, provider, track, target)
+        if target.job_future is not None:
+            try:
+                await target.job_future
+            except Exception:
+                pass  # the queue worker logged it; outcome stays unset
+        return target.outcome or "failed"
+
     async def _dispatch(
         self,
         queue: DownloadQueue,
@@ -346,11 +374,13 @@ class JobRunner:
             # a slot for minutes when flood-throttled, and a cache MISS
             # must never queue behind them on its way to the download
             # queue. Only actual hits enter the bounded section.
-            cached = await self._cache.get(track.provider, track.track_id)
-            if cached and cached.file_id:
-                async with self._cached_send_sem:
-                    if await self._try_cached_delivery(track, target):
-                        return "cached"
+            # Collection cache hits also wait their turn in the worker.
+            if not target.collection_item:
+                cached = await self._cache.get(track.provider, track.track_id)
+                if cached and cached.file_id:
+                    async with self._cached_send_sem:
+                        if await self._try_cached_delivery(track, target):
+                            return "cached"
             # Identical fresh download already queued or running? Wait
             # for it and deliver from the cache entry it writes — never
             # download the same track twice concurrently. The placeholder
@@ -370,10 +400,14 @@ class JobRunner:
                     track.track_id,
                     target.user_id,
                 )
+                if not target.collection_item:
+                    queue.promote(existing, target.user_id)
                 try:
                     await asyncio.shield(existing)
                 except Exception:
                     pass  # primary failed — re-check below
+                if target.collection_item:
+                    continue
                 cached = await self._cache.get(track.provider, track.track_id)
                 if cached and cached.file_id:
                     async with self._cached_send_sem:
@@ -404,7 +438,8 @@ class JobRunner:
             )
             await self._mark_failed(target, track)
             return "failed"
-        uid = target.user_id
+        # None for a collection item: those stay outside the per-user cap.
+        uid = None if target.collection_item else target.user_id
         if uid is not None and self._user_inflight.get(uid, 0) >= self._max_user_queue:
             logger.info(
                 "[{}:{}] user {} already has {} fresh downloads queued; rejecting",
@@ -415,7 +450,12 @@ class JobRunner:
             )
             await self._mark_queue_full(target, track)
             return "queue_full"
-        fut = queue.submit(lambda: self.run(provider, track, target), key=uid)
+        fut = queue.submit(
+            lambda: self.run(provider, track, target),
+            key=target.user_id,
+            low=target.collection_item,
+        )
+        target.job_future = fut
         self._inflight_jobs[job_key] = fut
         # Unregister only our own entry — by completion time a newer
         # submit for the same track may have replaced it.
@@ -429,7 +469,8 @@ class JobRunner:
         if uid is not None:
             self._user_inflight[uid] = self._user_inflight.get(uid, 0) + 1
             fut.add_done_callback(lambda _f, uid=uid: self._release_user_slot(uid))
-        if queue.pending > queue.concurrency:
+        # A collection item has no placeholder to show a position on.
+        if queue.pending > queue.concurrency and not target.collection_item:
             task = asyncio.create_task(
                 self._track_queue_position(queue, fut, track, target)
             )
@@ -1311,6 +1352,7 @@ class JobRunner:
                 raise DMNotOpenError(
                     f"can't deliver to chat {chat_id} — user has not opened a DM"
                 ) from e
+        target.outcome = "delivered"
 
         # Drop the placeholder. Telegram allows a bot to delete its own
         # messages within 48h; in DMs this always works.
@@ -1382,8 +1424,8 @@ class JobRunner:
                 message_id=source_message_id,
                 disable_notification=True,
             )
-            if target.user_id:
-                await self._send_forward_attribution(target.user_id, fwd.message_id)
+            if target.user_id and not target.collection_item:
+                await self.send_log_attribution(target.user_id, fwd.message_id)
         except Exception as e:
             logger.warning(
                 "forward-log copy failed to {}: {} (hint: channels usually need -100...)",
@@ -1391,9 +1433,15 @@ class JobRunner:
                 e,
             )
 
-    async def _send_forward_attribution(
-        self, user_id: int, reply_to_message_id: int
+    async def send_log_attribution(
+        self,
+        user_id: int,
+        reply_to_message_id: Optional[int] = None,
+        note: str = "",
     ) -> None:
+        """Post "Requested by <user>" to the log channel, as a reply to a
+        forwarded track or on its own. `note` is HTML appended on a second
+        line."""
         if not self._forward_log_channel_id:
             return
         try:
@@ -1421,6 +1469,8 @@ class JobRunner:
         # Bot default parse_mode is HTML, so a name containing '<' (e.g. "<3")
         # would otherwise blow up as "can't parse entities".
         text = f"Requested by {esc(display)} ({user_id})"
+        if note:
+            text += f"\n{note}"
         try:
             await self._bot.send_message(
                 chat_id=self._forward_log_channel_id,
@@ -1747,6 +1797,7 @@ class JobRunner:
         # rather than racing into the same TelegramForbidden again.
         if self._dm_probe is not None:
             self._dm_probe.drop_open(target.user_id)
+        target.outcome = "dm_blocked"
         kb = permission_required_kb(
             self._bot_username,
             track.provider,

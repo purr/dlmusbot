@@ -77,6 +77,24 @@ def format_url_caption(
     return " ".join(parts) or esc(url)
 
 
+COLLECTION_EMOJI = {"album": "💿", "playlist": "📚"}
+
+
+def format_collection_text(
+    kind: str, title: str, url: str, total: int, limit: int
+) -> str:
+    """Body of the whole-album / whole-playlist message: linked title and
+    how many tracks a "yes" downloads. It stays the same from the question
+    through progress to the result, only the buttons change. The link is
+    also how the button handlers find the collection again."""
+    emoji = COLLECTION_EMOJI.get(kind, "📁")
+    if total > limit:
+        count = f"first {limit:,} of {n_of(total, 'track')}"
+    else:
+        count = n_of(total, "track")
+    return f"{emoji} <a href='{html.escape(url)}'>{esc(title)}</a> · {count}"
+
+
 # ---- Generic placeholder shown when no track-info known yet -------------
 # Used for album/playlist landing message before we resolve individual tracks.
 PREPARING_TEXT = "🔄 Preparing your download..."

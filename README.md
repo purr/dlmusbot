@@ -8,6 +8,11 @@ Telegram music download bot with inline search and direct-link downloads.
 - Direct chat mode (send track/album/playlist/artist links in DM, share
   shortlinks included). A link from a service we don't support gets an
   explicit reply instead of silence.
+- Send a Spotify or SoundCloud album or playlist in a private chat.
+  Choose Yes to receive individual audio files or No to dismiss the request.
+  The same message shows progress and the final counts. Each user can run
+  one collection at a time. Single requests take priority. With two or more
+  workers, the bot reserves one for single requests.
 - Providers:
   - Spotify (requires `SP_DC`)
   - SoundCloud (auto client_id)
@@ -57,6 +62,8 @@ Key settings:
   `SP_DC` cookie or the TOTP code, a yt-dlp auto-update and its restart, a
   failed auto-update)
 - `DOWNLOAD_CONCURRENCY` (optional; 0 = auto, one worker per CPU core)
+- `MAX_COLLECTION_TRACKS` (default 100) limits each album or playlist to
+  the first N tracks. The confirmation shows the limit for longer lists.
 - `MAX_FILE_MB`
 - `INLINE_RESULTS`
 - `SEARCH_PER_PROVIDER`

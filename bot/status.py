@@ -4,6 +4,9 @@ Callback data schema (kept short — Telegram caps at 64 bytes):
     download:<provider>:<track_id>     start / retry a download
     download_status                    no-op label (Downloading...)
     permission_info                    no-op alert (Permission Required)
+    coll:yes:<kind>                    download the whole album / playlist
+    coll:no                            decline it
+    coll:status:<kind>                 progress label of a running one
 """
 
 from __future__ import annotations
@@ -54,6 +57,10 @@ STATUS_ALERTS: dict[str, str] = {
     "queue_full": (
         "You have too many tracks in the download queue. Wait for some "
         "to finish, then tap Try Again."
+    ),
+    "collection_done": (
+        "Finished. A track that couldn't be downloaded has its own message "
+        "with the reason."
     ),
     "final_failed": "Couldn't download. Try a different track or service.",
     "final_failed:too_long": ("This track is too long to upload to Telegram, sorry!"),
@@ -422,6 +429,59 @@ def inline_queue_kb(position: int, total: int) -> InlineKeyboardMarkup:
     row, mirroring `inline_stage_kb`."""
     return InlineKeyboardMarkup(
         inline_keyboard=[[queue_position_button(position, total)]]
+    )
+
+
+# ---- whole album / playlist in DM ---------------------------------------
+
+
+def collection_confirm_kb(kind: str, url: str) -> InlineKeyboardMarkup:
+    """Yes / no under the "download all of it?" message, plus the inline
+    picker for users who only want some of the tracks."""
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text="✅ Yes, download", callback_data=f"coll:yes:{kind}"
+                ),
+                InlineKeyboardButton(text="❌ No", callback_data="coll:no"),
+            ],
+            [
+                InlineKeyboardButton(
+                    text=f"🔍 Open {kind} inline",
+                    switch_inline_query_current_chat=url,
+                )
+            ],
+        ]
+    )
+
+
+def collection_progress_kb(
+    kind: str, done: int = 0, total: int = 0
+) -> InlineKeyboardMarkup:
+    """Live "N of M" label while a collection runs; without a total, the
+    track list is still loading."""
+    text = f"⏳ Downloading {done}/{total}" if total else "⏳ Loading tracks..."
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [InlineKeyboardButton(text=text, callback_data=f"coll:status:{kind}")]
+        ]
+    )
+
+
+def collection_done_kb(sent: int, total: int) -> InlineKeyboardMarkup:
+    """Result label once a collection is through. `total` is 0 when the
+    track list itself couldn't be loaded."""
+    if not sent:
+        text = "❌ Couldn't download"
+    elif sent >= total:
+        text = f"✅ {n_of(sent, 'track')} sent"
+    else:
+        text = f"✅ {sent} sent · ❌ {total - sent} failed"
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [InlineKeyboardButton(text=text, callback_data="status:collection_done")]
+        ]
     )
 
 

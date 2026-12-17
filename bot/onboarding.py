@@ -28,9 +28,10 @@ _SERVICE_LABEL: dict[str, str] = {
     "youtube_music": "YouTube Music",
 }
 
-# URL kinds each service accepts. Only `track` is deliverable in DM; the
-# rest are inline-only (see `_reject_collection` / `_reject_artist` in
-# handlers/dm.py), which is what the container step explains.
+# URL kinds each service accepts besides `track`, which is what the
+# container step lists. In DM a Spotify or SoundCloud album / playlist is
+# downloaded whole after a yes / no question; the others bounce to inline
+# (see `_reject_collection` / `_reject_artist` in handlers/dm.py).
 _CONTAINER_KINDS: dict[str, tuple[str, ...]] = {
     "spotify": ("playlist", "album", "artist"),
     "soundcloud": ("playlist", "album", "artist"),

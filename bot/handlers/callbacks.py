@@ -10,6 +10,9 @@ status:<stage>                     status-button click → alert popup
 download_status                    legacy no-op label (kept for any old
                                    inline messages still in transit).
 permission_info                    no-op alert (Permission Required)
+coll:yes:<kind>                    answer to "download the whole album /
+coll:no                            playlist?", see bot/collection.py
+coll:status:<kind>                 progress button of a running one
 """
 
 from __future__ import annotations
@@ -27,9 +30,16 @@ from core.exceptions import DlmusError, ProviderError
 from core.logging_setup import logger
 from providers.registry import Registry
 
+from ..collection import CollectionRunner, request_from_message
 from ..dm_probe import DMProbe
 from ..jobs import DeliveryTarget, JobRunner
-from ..status import failed_kb, final_failed_kb, lookup_status_alert, permission_required_kb
+from ..status import (
+    collection_confirm_kb,
+    failed_kb,
+    final_failed_kb,
+    lookup_status_alert,
+    permission_required_kb,
+)
 
 router = Router(name="callbacks")
 
@@ -65,6 +75,58 @@ async def on_permission_info(cb: CallbackQuery) -> None:
             "Tap the button below.",
             show_alert=True,
         )
+
+
+@router.callback_query(lambda q: q.data and q.data.startswith("coll:"))
+async def on_collection(
+    cb: CallbackQuery,
+    registry: Registry,
+    collections: CollectionRunner,
+) -> None:
+    """Buttons under the "download the whole album / playlist?" message."""
+    _prefix, action, *rest = (cb.data or "").split(":")
+    msg = cb.message
+    alert: Optional[str] = None
+    toast: Optional[str] = None
+
+    if msg is None or msg.chat.type != "private" or msg.chat.id != cb.from_user.id:
+        alert = "This button no longer works. Send the link again."
+    elif action == "no":
+        with contextlib.suppress(TelegramBadRequest):
+            await cb.bot.delete_message(msg.chat.id, msg.message_id)
+    else:
+        req = request_from_message(
+            msg, cb.from_user.id, rest[0] if rest else "", registry
+        )
+        if req is None:
+            alert = "This button no longer works. Send the link again."
+        elif action == "yes":
+            if collections.start(req):
+                toast = "Download started! The tracks will appear one by one."
+            else:
+                alert = (
+                    "You already have an album or playlist downloading. "
+                    "Wait for it to finish, then tap Yes again."
+                )
+        elif collections.is_running(req.user_id, req.message_id):
+            alert = (
+                "Sending the tracks one by one. Single tracks you request "
+                "meanwhile go first."
+            )
+        else:
+            # A progress button nobody is updating: the run ended with a
+            # restart. The message still links to the collection, so the
+            # question goes back up instead of leaving a dead label.
+            with contextlib.suppress(TelegramBadRequest):
+                await cb.bot.edit_message_reply_markup(
+                    chat_id=req.chat_id,
+                    message_id=req.message_id,
+                    reply_markup=collection_confirm_kb(req.kind, req.url),
+                )
+            alert = "This download was interrupted. Tap Yes to start it again."
+
+    with contextlib.suppress(TelegramBadRequest):
+        await cb.answer(alert or toast, show_alert=alert is not None)
 
 
 @router.callback_query(lambda q: q.data and q.data.startswith("download:"))

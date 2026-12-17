@@ -6,6 +6,9 @@ Posts the FULL placeholder (purr-style):
 
 Then the job runner sends the audio with the same caption + final buttons
 [Source · Artist] and deletes the placeholder.
+
+An album or playlist link gets a yes / no question instead; the answer is
+handled in handlers/callbacks.py and the download in bot/collection.py.
 """
 
 from __future__ import annotations
@@ -24,10 +27,17 @@ from core.models import Track
 from core.url_parser import ParsedURL, looks_like_url, parse_all, resolve_url_kind
 from providers.registry import Registry
 
+from ..collection import COLLECTION_PROVIDERS, CollectionRunner, fetch_collection
 from ..dm_probe import DMProbe
 from ..jobs import DeliveryTarget, JobRunner
-from ..status import failed_kb, failed_status_button, final_failed_kb, placeholder_kb
-from ..ui import PREPARING_TEXT, format_url_caption
+from ..status import (
+    collection_confirm_kb,
+    failed_kb,
+    failed_status_button,
+    final_failed_kb,
+    placeholder_kb,
+)
+from ..ui import PREPARING_TEXT, format_collection_text, format_url_caption
 
 # Pretty labels for the album/playlist DM-rejection notice.
 _KIND_LABEL = {
@@ -51,8 +61,8 @@ async def _reject_collection(
     parsed: ParsedURL,
     kind_label: str = "album",
 ) -> None:
-    """DMs only deliver single tracks — albums / playlists would hammer the
-    download queue with dozens of jobs at once. Politely refuse with a
+    """For providers outside `COLLECTION_PROVIDERS`, whose albums /
+    playlists can't be downloaded whole. Politely refuse with a
     button that fills the user's chatbox with the same URL via inline
     mode (`switch_inline_query_current_chat`), so they pick individual
     tracks from the inline result list."""
@@ -71,6 +81,27 @@ async def _reject_collection(
                 ]
             ]
         ),
+        disable_notification=True,
+        disable_web_page_preview=True,
+    )
+
+
+async def _offer_collection(
+    message: Message,
+    kind: str,
+    title: str,
+    url: str,
+    total: int,
+    limit: int,
+) -> None:
+    """Ask before downloading a whole album / playlist: one message with
+    yes / no buttons and the inline picker as the third way out. Nothing
+    is queued until the user taps yes."""
+    if total <= 0:
+        raise TrackNotFoundError(f"{kind} has no tracks: {url}")
+    await message.reply(
+        format_collection_text(kind, title, url, total, limit),
+        reply_markup=collection_confirm_kb(kind, url),
         disable_notification=True,
         disable_web_page_preview=True,
     )
@@ -165,12 +196,12 @@ async def _enqueue_url(
     registry: Registry,
     job_runner: JobRunner,
     queue,
+    collections: CollectionRunner,
 ) -> None:
     logger.info(
-        "url received: provider={} kind={} id={} from user={}",
+        "url received: provider={} kind={} from user={}",
         parsed.provider,
         parsed.kind,
-        parsed.entity_id,
         message.from_user.id if message.from_user else "?",
     )
     provider = registry.get(parsed.provider)
@@ -187,12 +218,27 @@ async def _enqueue_url(
             )
         parsed = new_parsed
 
-    # Albums / playlists are inline-only. DM downloads only allowed for
-    # single tracks — pasting a 35-track album would otherwise queue a
-    # mass download the user almost never wants. Bounce them to inline
-    # via `switch_inline_query_current_chat`.
+    # A pasted album / playlist is never queued on sight: the user is
+    # asked first, and providers that can't deliver a whole collection
+    # bounce to inline via `switch_inline_query_current_chat`.
     if parsed.kind in ("album", "playlist"):
-        await _reject_collection(message, parsed, kind_label=parsed.kind)
+        if parsed.provider not in COLLECTION_PROVIDERS:
+            await _reject_collection(message, parsed, kind_label=parsed.kind)
+            return
+        # One track is enough to learn the title and the full length.
+        found = await fetch_collection(
+            provider, parsed.kind, parsed.entity_id, limit=1
+        )
+        if found is None:
+            raise TrackNotFoundError(f"{parsed.kind} not found: {parsed.url}")
+        await _offer_collection(
+            message,
+            parsed.kind,
+            found.title,
+            parsed.url,
+            found.total_tracks or len(found.tracks),
+            collections.max_tracks,
+        )
         return
 
     if parsed.kind == "artist":
@@ -250,9 +296,16 @@ async def _enqueue_url(
         if kind == "playlist":
             # SoundCloud lumps both albums and playlists under
             # kind="playlist"; only the `is_album` flag distinguishes
-            # them. Either way DM rejects — bounce to inline.
-            label = "album" if data.get("is_album") else "playlist"
-            await _reject_collection(message, parsed, kind_label=label)
+            # them. The resolve already carries title and track list.
+            await _offer_collection(
+                message,
+                "album" if data.get("is_album") else "playlist",
+                data.get("title") or "<unknown>",
+                # query-free, so the button handlers parse it back
+                provider.canonical_url(parsed.kind, parsed.entity_id),
+                len(data.get("tracks") or []),
+                collections.max_tracks,
+            )
             return
         if kind == "user":
             # Artist profile — same bounce as the generic artist branch.
@@ -269,6 +322,7 @@ async def on_dm_text(
     registry: Registry,
     job_runner: JobRunner,
     queue,
+    collections: CollectionRunner,
     dm_probe: DMProbe,
     bot_username: str,
 ) -> None:
@@ -283,9 +337,8 @@ async def on_dm_text(
         # chat that happens to contain one stays unanswered.
         if looks_like_url(text):
             logger.info(
-                "<cyan>[dm]</cyan> user={} unsupported url={!r}",
+                "<cyan>[dm]</cyan> user={} unsupported url",
                 message.from_user.id,
-                text.strip()[:220],
             )
             try:
                 await message.reply(
@@ -299,15 +352,14 @@ async def on_dm_text(
                 )
         return
     logger.info(
-        "<cyan>[dm]</cyan> user={} urls={} text={!r}",
+        "<cyan>[dm]</cyan> user={} urls={}",
         message.from_user.id,
         len(urls),
-        text.strip()[:220],
     )
 
     # Instant ack only when we'll actually queue more than one track —
     # single-track URLs get the rich placeholder, album/playlist URLs get
-    # the inline-bounce notice (sending PREPARING_TEXT in those cases
+    # their yes / no question (sending PREPARING_TEXT in those cases
     # would just be a duplicate confirmation message).
     track_urls = sum(1 for u in urls if u.kind == "track")
     if track_urls > 1:
@@ -318,13 +370,14 @@ async def on_dm_text(
 
     for parsed in urls:
         try:
-            await _enqueue_url(parsed, message, registry, job_runner, queue)
+            await _enqueue_url(
+                parsed, message, registry, job_runner, queue, collections
+            )
         except ProviderError as e:
             logger.error(
-                "dm enqueue failed [{}] (ProviderError reason={}): {}",
-                parsed.url,
+                "dm enqueue failed [{}] (ProviderError reason={})",
+                parsed.provider,
                 getattr(e, "reason", None),
-                e,
             )
             try:
                 await message.reply(
@@ -336,14 +389,13 @@ async def on_dm_text(
                 )
             except Exception as re:
                 logger.error(
-                    "dm failure-reply send failed [{}] ({}): {}",
-                    parsed.url,
+                    "dm failure-reply send failed [{}] ({})",
+                    parsed.provider,
                     type(re).__name__,
-                    re,
                 )
         except DlmusError as e:
             logger.error(
-                "dm enqueue failed [{}] ({}): {}", parsed.url, type(e).__name__, e
+                "dm enqueue failed [{}] ({})", parsed.provider, type(e).__name__
             )
             try:
                 await message.reply(
@@ -353,13 +405,12 @@ async def on_dm_text(
                 )
             except Exception as re:
                 logger.error(
-                    "dm failure-reply send failed [{}] ({}): {}",
-                    parsed.url,
+                    "dm failure-reply send failed [{}] ({})",
+                    parsed.provider,
                     type(re).__name__,
-                    re,
                 )
         except Exception:
-            logger.exception("dm enqueue crashed [{}]", parsed.url)
+            logger.error("dm enqueue crashed [{}]", parsed.provider)
             try:
                 await message.reply(
                     format_url_caption(parsed.url, bot_username, parsed.provider),
@@ -368,8 +419,7 @@ async def on_dm_text(
                 )
             except Exception as re:
                 logger.error(
-                    "dm crash-reply send failed [{}] ({}): {}",
-                    parsed.url,
+                    "dm crash-reply send failed [{}] ({})",
+                    parsed.provider,
                     type(re).__name__,
-                    re,
                 )

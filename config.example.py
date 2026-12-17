@@ -101,6 +101,14 @@ MAX_FILE_MB: int = 50
 # with a Try Again button. Cached tracks bypass the queue and never count.
 MAX_USER_QUEUE: int = 10
 
+# Most tracks one "download the whole album / playlist" takes (Spotify and
+# SoundCloud links in DM, after a yes / no question). A longer one is cut to
+# its first tracks and the question says so. These tracks run at low
+# priority, outside MAX_USER_QUEUE, one collection per user at a time.
+# A fresh Spotify track takes about 11 s, so 100 keep three of four workers
+# busy for roughly 6 minutes.
+MAX_COLLECTION_TRACKS: int = 100
+
 # JSON cache mapping (provider, track_id, format) -> Telegram file_id. This
 # is just metadata — no audio bytes are stored locally. Survives restarts so
 # repeat downloads return instantly via Telegram's CDN.

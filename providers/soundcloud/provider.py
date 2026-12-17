@@ -296,6 +296,12 @@ def _format_metadata(t: dict) -> tuple[str, str, str]:
     return f"mp3_{proto}", "mp3", "audio/mpeg"
 
 
+# Stations, charts and other sets SoundCloud generates itself
+# (soundcloud.com/discover/sets/...) resolve as "system-playlist". They
+# carry the same `tracks` array of stubs as a user's playlist.
+_PLAYLIST_KINDS = ("playlist", "system-playlist")
+
+
 class SoundCloudProvider(Provider):
     name = "soundcloud"
     label = "SoundCloud"
@@ -404,7 +410,8 @@ class SoundCloudProvider(Provider):
         bot layer can decide whether to treat it as track / playlist / album
         without doing the request twice."""
         data = await self._api.resolve(entity_id)
-        return (data.get("kind") or "unknown"), data
+        kind = data.get("kind") or "unknown"
+        return ("playlist" if kind in _PLAYLIST_KINDS else kind), data
 
     async def preflight_track(self, track: Track) -> None:
         """Fail fast when no playable stream URL can be resolved."""
@@ -460,12 +467,10 @@ class SoundCloudProvider(Provider):
         self, entity_id: str, *, offset: int = 0, limit: Optional[int] = None
     ) -> Optional[Album]:
         data = await self._api.resolve(entity_id)
-        if data.get("kind") != "playlist" or not data.get("is_album"):
+        if data.get("kind") not in _PLAYLIST_KINDS or not data.get("is_album"):
             return None
         owner_user = data.get("user") or {}
-        hydrated, total = await self._hydrate_playlist_tracks(data)
-        if offset or limit is not None:
-            hydrated = hydrated[offset : (offset + limit) if limit else None]
+        hydrated, total = await self._hydrate_playlist_tracks(data, offset, limit)
         return Album(
             provider="soundcloud",
             album_id=str(data.get("id")),
@@ -536,11 +541,9 @@ class SoundCloudProvider(Provider):
         self, entity_id: str, *, offset: int = 0, limit: Optional[int] = None
     ) -> Optional[Playlist]:
         data = await self._api.resolve(entity_id)
-        if data.get("kind") != "playlist" or data.get("is_album"):
+        if data.get("kind") not in _PLAYLIST_KINDS or data.get("is_album"):
             return None
-        hydrated, total = await self._hydrate_playlist_tracks(data)
-        if offset or limit is not None:
-            hydrated = hydrated[offset : (offset + limit) if limit else None]
+        hydrated, total = await self._hydrate_playlist_tracks(data, offset, limit)
         return Playlist(
             provider="soundcloud",
             playlist_id=str(data.get("id")),
@@ -553,7 +556,7 @@ class SoundCloudProvider(Provider):
         )
 
     async def _hydrate_playlist_tracks(
-        self, playlist_data: dict,
+        self, playlist_data: dict, offset: int, limit: Optional[int],
     ) -> tuple[list[Track], int]:
         """Resolve a SoundCloud playlist's `tracks` array into core.Track[].
 
@@ -566,8 +569,9 @@ class SoundCloudProvider(Provider):
         loses a few region-locked entries."""
         items = playlist_data.get("tracks") or []
         total = len(items)
+        items = items[offset : offset + limit if limit is not None else None]
         if not items:
-            return [], 0
+            return [], total
 
         # Find the stubs (no `title`) and batch-resolve them.
         stub_ids = [it.get("id") for it in items if not it.get("title") and it.get("id") is not None]
