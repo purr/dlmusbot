@@ -62,7 +62,7 @@ Key settings:
   `SP_DC` cookie or the TOTP code, a yt-dlp auto-update and its restart, a
   failed auto-update)
 - `DOWNLOAD_CONCURRENCY` (optional; 0 = auto, one worker per CPU core)
-- `MAX_COLLECTION_TRACKS` (default 100) limits each album or playlist to
+- `MAX_COLLECTION_TRACKS` (default 300) limits each album or playlist to
   the first N tracks. The confirmation shows the limit for longer lists.
 - `MAX_FILE_MB`
 - `INLINE_RESULTS`

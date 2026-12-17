@@ -146,7 +146,7 @@ async def run(cfg: Any) -> bool:
         bot=bot,
         job_runner=job_runner,
         queue=queue,
-        max_tracks=int(getattr(cfg, "MAX_COLLECTION_TRACKS", 100) or 100),
+        max_tracks=int(getattr(cfg, "MAX_COLLECTION_TRACKS", 300) or 300),
     )
 
     # Start the periodic backup loop (no-op unless a valid, admin-with-Edit-
