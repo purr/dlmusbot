@@ -141,6 +141,7 @@ INLINE_FAILURES_CAP = 4096
 # instead of immediately surfacing failure. Distinct from the inline
 # retry counter above (that's user-driven, this is bot-driven).
 MAX_DOWNLOAD_ATTEMPTS = 3
+SPOTIFY_DOWNLOAD_TIMEOUT_S = 120
 DOWNLOAD_RETRY_DELAY_S = 0.5
 MAX_UPLOAD_ATTEMPTS = 3
 UPLOAD_RETRY_DELAY_S = 1.0
@@ -245,11 +246,11 @@ class JobRunner:
         # a timer for as long as a job is running. One loop per chat,
         # shared by every job in it — see bot/chat_action.py.
         self._actions = ChatActionHub(bot)
-        # (provider, track_id) -> queue future of the fresh download that
+        # (provider, track_id) -> delivery target of the fresh download that
         # is currently queued or running for that exact track. Later
         # requests for the same track piggyback on it (await + deliver
         # from the cache entry it writes) instead of downloading twice.
-        self._inflight_jobs: dict[tuple[str, str], asyncio.Future] = {}
+        self._inflight_jobs: dict[tuple[str, str], DeliveryTarget] = {}
 
     @staticmethod
     def _normalize_channel_id(channel_id: Optional[str]) -> Optional[str]:
@@ -296,6 +297,15 @@ class JobRunner:
             original_spotify_url=original_spotify_url,
         )
 
+    def is_pending(self, provider: str, track_id: str, user_id: int) -> bool:
+        target = self._inflight_jobs.get((provider, track_id))
+        return (
+            target is not None
+            and target.user_id == user_id
+            and target.job_future is not None
+            and not target.job_future.done()
+        )
+
     def enqueue(
         self,
         queue: DownloadQueue,
@@ -303,14 +313,11 @@ class JobRunner:
         track: Track,
         target: DeliveryTarget,
     ) -> "asyncio.Task[str]":
-        """Route a request. Tracks with a cached file_id are delivered
-        immediately (a file_id send is a cheap Telegram API call, not a
-        download) — they never wait behind real downloads. Only cache
-        misses (and stale entries that need a re-download) enter the
-        download queue.
+        """New singles can use a cached file_id immediately. Background
+        requests go through the queue even on cache hits.
 
         Returns the dispatch task; its result is the outcome — "cached" |
-        "queued" | "queue_full" | "dm_blocked" | "failed" — for callers
+        "queued" | "pending" | "queue_full" | "dm_blocked" | "failed" for callers
         that want to phrase an accurate acknowledgement."""
         task = asyncio.create_task(self._dispatch(queue, provider, track, target))
         self._queue_tasks.add(task)
@@ -369,13 +376,16 @@ class JobRunner:
         placeholder's status button showing the job's live queue position
         until a worker picks it up."""
         job_key = (track.provider, track.track_id)
+        # Old DM retry buttons carry no playlist identity. Keep them behind
+        # fresh singles, but still charge them to the normal per-user cap.
+        low = target.collection_item or target.request_source == "callback_chat"
         try:
             # Peek before taking a semaphore slot: cached sends can hold
             # a slot for minutes when flood-throttled, and a cache MISS
             # must never queue behind them on its way to the download
             # queue. Only actual hits enter the bounded section.
             # Collection cache hits also wait their turn in the worker.
-            if not target.collection_item:
+            if not low:
                 cached = await self._cache.get(track.provider, track.track_id)
                 if cached and cached.file_id:
                     async with self._cached_send_sem:
@@ -391,22 +401,28 @@ class JobRunner:
             # (synchronously, below) and the rest must piggyback THAT
             # instead of each submitting their own duplicate.
             while True:
-                existing = self._inflight_jobs.get(job_key)
+                primary = self._inflight_jobs.get(job_key)
+                existing = primary.job_future if primary else None
                 if existing is None or existing.done():
                     break
+                if (
+                    target.request_source == "callback_chat"
+                    and primary.user_id == target.user_id
+                ):
+                    return "pending"
                 logger.info(
                     "[{}:{}] identical download in flight; piggybacking user={}",
                     track.provider,
                     track.track_id,
                     target.user_id,
                 )
-                if not target.collection_item:
+                if not low:
                     queue.promote(existing, target.user_id)
                 try:
                     await asyncio.shield(existing)
                 except Exception:
                     pass  # primary failed — re-check below
-                if target.collection_item:
+                if low:
                     continue
                 cached = await self._cache.get(track.provider, track.track_id)
                 if cached and cached.file_id:
@@ -453,16 +469,16 @@ class JobRunner:
         fut = queue.submit(
             lambda: self.run(provider, track, target),
             key=target.user_id,
-            low=target.collection_item,
+            low=low,
         )
         target.job_future = fut
-        self._inflight_jobs[job_key] = fut
+        self._inflight_jobs[job_key] = target
         # Unregister only our own entry — by completion time a newer
         # submit for the same track may have replaced it.
         fut.add_done_callback(
             lambda _f, k=job_key: (
                 self._inflight_jobs.pop(k, None)
-                if self._inflight_jobs.get(k) is _f
+                if self._inflight_jobs.get(k) is target
                 else None
             )
         )
@@ -843,12 +859,14 @@ class JobRunner:
         used_fit_reencode = False
         reencoded_kbps = 0
         with tempfile.TemporaryDirectory(prefix="dlmus_") as tmp:
-            result = await self._download_with_retries(
-                provider,
-                track,
-                tmp,
-                on_stage=set_stage,
-            )
+            budget = SPOTIFY_DOWNLOAD_TIMEOUT_S if provider.name == "spotify" else None
+            try:
+                async with asyncio.timeout(budget):
+                    result = await self._download_with_retries(
+                        provider, track, tmp, on_stage=set_stage
+                    )
+            except TimeoutError as e:
+                raise ProviderError(f"{provider.name} download timed out") from e
             trimmed_path, removed_silence_s = await trim_long_edge_silence(
                 result.file_path,
                 min_edge_seconds=15.0,

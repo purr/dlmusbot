@@ -443,8 +443,11 @@ class SpotifyProvider(Provider):
 
     # ---- session caching -------------------------------------------------
 
-    async def _drop_session(self) -> None:
+    async def _drop_session(self, expected: Optional[Session] = None) -> None:
         async with self._session_lock:
+            # A sibling may already have replaced the failing connection.
+            if expected is not None and self._session is not expected:
+                return
             sess, self._session = self._session, None
         if sess is not None:
             try:
@@ -482,31 +485,34 @@ class SpotifyProvider(Provider):
     async def _with_session(
         self,
         fn: Callable[[Session], Awaitable[T]],
+        *,
+        attempts: int = _SESSION_RETRY_ATTEMPTS,
     ) -> T:
         """Run an operation against the cached session. AP sockets die for
         all sorts of reasons (idle drops, server-side rotations, transient
         TLS resets) so we retry up to `_SESSION_RETRY_ATTEMPTS` times,
         dropping + reconnecting between each. Brief backoff between
         attempts so we don't hammer the AP server when it's mid-restart."""
-        last_err: Optional[BaseException] = None
-        for attempt in range(1, _SESSION_RETRY_ATTEMPTS + 1):
+        for attempt in range(1, attempts + 1):
+            sess = None
             try:
                 sess = await self._get_session()
                 return await fn(sess)
             except _RECONNECTABLE as e:
-                last_err = e
-                if attempt >= _SESSION_RETRY_ATTEMPTS:
-                    break
+                if sess is not None and not sess.is_connected:
+                    await self._drop_session(sess)
+                if attempt >= attempts:
+                    raise SpotifyDownloaderError(
+                        f"session failed ({type(e).__name__})"
+                    ) from e
                 log.warning(
                     "spotify session call failed (%s) attempt %d/%d; reconnecting",
                     e,
                     attempt,
-                    _SESSION_RETRY_ATTEMPTS,
+                    attempts,
                 )
-                await self._drop_session()
                 await asyncio.sleep(_SESSION_RETRY_DELAY_S * attempt)
-        assert last_err is not None
-        raise last_err
+        raise ValueError("attempts must be positive")
 
     # ---- url plumbing ----------------------------------------------------
 
@@ -934,7 +940,9 @@ class SpotifyProvider(Provider):
                         output_dir=dest_dir,
                         preferred_formats=SPOTIFY_FORMAT_PRIORITY,
                         progress=progress,
-                    )
+                    ),
+                    # JobRunner already retries the download up to three times.
+                    attempts=1,
                 )
         except TrackUnavailableError as e:
             raise ProviderError(

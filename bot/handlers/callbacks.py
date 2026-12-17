@@ -151,6 +151,11 @@ async def on_download(
         return
 
     target = _target_for(cb)
+    if not target.inline_message_id and job_runner.is_pending(
+        provider_name, track_id, cb.from_user.id
+    ):
+        await cb.answer("This track is already queued or downloading.")
+        return
 
     if target.inline_message_id and not await dm_probe.can_dm(cb.bot, cb.from_user.id):
         with contextlib.suppress(TelegramBadRequest):
@@ -214,6 +219,7 @@ async def on_download(
     await cb.answer(
         {
             "cached": "🎧 Sent! Check the track above.",
+            "pending": "This track is already queued or downloading.",
             "queue_full": "Queue limit reached — wait for your downloads to finish.",
             "dm_blocked": "Open the DM with the bot first.",
             "failed": "Couldn't send that one. Try again?",

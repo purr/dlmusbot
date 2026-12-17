@@ -10,9 +10,8 @@ a key (and all keyless jobs) stay FIFO among themselves; with a single bucket
 the queue degenerates to plain FIFO, matching the old behaviour.
 
 Two priorities: `submit(job, low=True)` puts a job in a second set of buckets
-that is only served while no normal job waits. Low jobs also never hold every
-worker at once (one stays free when the pool has more than one), so a bulk
-download cannot make a single request wait for a whole track to finish.
+served only when no normal job waits. Run one background job at a time
+so it cannot occupy both Spotify slots on a four-core server.
 """
 
 from __future__ import annotations
@@ -41,9 +40,8 @@ class DownloadQueue(Generic[T]):
         # with work.
         self._buckets: _Buckets[T] = OrderedDict()
         # Same shape for low-priority jobs; served only when `_buckets`
-        # is empty and fewer than `_low_slots` low jobs are running.
+        # is empty and no other low job is running.
         self._low_buckets: _Buckets[T] = OrderedDict()
-        self._low_slots = max(1, concurrency - 1)
         self._low_active = 0
         # Fires whenever the pending set changes (job submitted or pulled)
         # or a low slot frees up. Idle workers wait on it, and position
@@ -130,7 +128,7 @@ class DownloadQueue(Generic[T]):
         item = self._pop_from(self._buckets)
         if item is not None:
             return item, False
-        if self._low_active < self._low_slots:
+        if not self._low_active:
             item = self._pop_from(self._low_buckets)
             if item is not None:
                 return item, True
@@ -238,7 +236,9 @@ class DownloadQueue(Generic[T]):
             except asyncio.CancelledError:
                 if not fut.done():
                     fut.cancel()
-                raise
+                # A cancelled dependency must not permanently shrink the pool.
+                if asyncio.current_task().cancelling():
+                    raise
             except Exception as e:
                 log.exception("download worker %d job failed", idx)
                 if not fut.done():

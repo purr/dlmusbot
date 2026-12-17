@@ -19,14 +19,18 @@ import hashlib
 import hmac
 import os
 import struct
+from contextlib import asynccontextmanager
 from typing import Optional
 
 import aiohttp
 
 from . import protobuf as pb
-from .exceptions import HandshakeError, LoginError, MercuryError
+from .exceptions import HandshakeError, LoginError, MercuryError, SpotifyDownloaderError
 from .shannon import Shannon
 
+
+REQUEST_TIMEOUT_S = 15
+CLOSE_TIMEOUT_S = 2
 
 DH_PRIME = int.from_bytes(
     bytes.fromhex(
@@ -192,9 +196,10 @@ class Session:
         except (OSError, asyncio.TimeoutError) as e:
             raise HandshakeError(f"failed connecting to AP {host}:{port}: {e}") from e
         try:
-            await self._handshake()
-            await self._authenticate()
-        except (HandshakeError, LoginError):
+            async with asyncio.timeout(30):
+                await self._handshake()
+                await self._authenticate()
+        except (HandshakeError, LoginError, OSError, asyncio.CancelledError):
             await self.close()
             raise
 
@@ -285,10 +290,7 @@ class Session:
         cre = _build_client_response_encrypted(self._access_token, self._device_id)
         await self._send_encoded(PACKET_LOGIN, cre)
         # Drain non-fatal early packets until APWelcome / AuthFailure.
-        deadline = asyncio.get_running_loop().time() + 30
         while True:
-            if asyncio.get_running_loop().time() > deadline:
-                raise LoginError("auth timed out waiting for APWelcome")
             cmd, payload = await self._recv_encoded()
             if cmd == PACKET_AP_WELCOME:
                 return
@@ -305,9 +307,21 @@ class Session:
         self._mercury_seq += 1
         return s
 
+    @asynccontextmanager
+    async def _request(self):
+        async with self._lock:
+            try:
+                # Bound the entire exchange, including unrelated packets.
+                async with asyncio.timeout(REQUEST_TIMEOUT_S):
+                    yield
+            except (OSError, HandshakeError, MercuryError, asyncio.CancelledError):
+                # A partial response cannot be reused by the next waiter.
+                await self.close()
+                raise
+
     async def mercury_get(self, uri: str) -> bytes:
         """GET via Mercury. Returns concatenated body bytes (post-Header parts)."""
-        async with self._lock:
+        async with self._request():
             seq = self._next_mercury_seq()
             header = pb.encode([
                 (1, pb.LEN, uri.encode("utf-8")),
@@ -360,7 +374,7 @@ class Session:
                     status = 200 if raw is None else (raw >> 1) ^ -(raw & 1)
                     if not (200 <= status < 300):
                         body_preview = b"".join(buf[1:])[:200]
-                        raise MercuryError(
+                        raise SpotifyDownloaderError(
                             f"mercury GET status {status}, body={body_preview!r}"
                         )
                     return b"".join(buf[1:])
@@ -372,7 +386,7 @@ class Session:
         self, file_id: bytes, track_gid: bytes
     ) -> bytes:
         """Request 16-byte AES key for (file_id, track_gid)."""
-        async with self._lock:
+        async with self._request():
             seq = self._mercury_seq
             self._mercury_seq += 1
             payload = file_id + track_gid + struct.pack(">I", seq) + b"\x00\x00"
@@ -387,19 +401,21 @@ class Session:
                     got = struct.unpack(">I", body[:4])[0]
                     if got == seq:
                         code = struct.unpack(">H", body[4:6])[0]
-                        raise MercuryError(f"audio_key error code {code}")
+                        # A rejection is a valid reply, not a broken socket.
+                        raise SpotifyDownloaderError(f"audio_key error code {code}")
                 elif cmd == PACKET_PING:
                     await self._send_encoded(PACKET_PONG, body)
 
     async def close(self) -> None:
         if self._writer is not None:
-            try:
-                self._writer.close()
-                await self._writer.wait_closed()
-            except (OSError, asyncio.CancelledError):
-                pass
-            self._writer = None
+            writer, self._writer = self._writer, None
             self._reader = None
+            writer.close()
+            try:
+                async with asyncio.timeout(CLOSE_TIMEOUT_S):
+                    await writer.wait_closed()
+            except OSError:
+                pass
         if self._owns_http and self._http is not None:
             await self._http.close()
             self._http = None
